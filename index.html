@@ -538,18 +538,18 @@
 <script>
 /* =========================================================
    CONFIGURACIÓN DE CONEXIÓN CON GOOGLE DRIVE
-   1) Crea una API Key en Google Cloud Console con la
-      Google Drive API habilitada y pégala abajo.
+   1) La lectura usa la sesión de Google de quien entra
+      (permiso de solo lectura de Drive). Ya no hay clave
+      de API en este archivo.
    2) La carpeta raíz y sus subcarpetas (una por persona)
-      deben estar compartidas como "Cualquiera con el
-      enlace - Lector".
+      deben estar compartidas SOLO con las personas que
+      usan el panel (nunca "Cualquiera con el enlace").
    3) Cada subcarpeta debe contener un archivo "datos.json"
       (y opcionalmente un PDF de resumen).
    No se requiere tocar nada más de este archivo para
    agregar gente nueva: solo crea su carpeta en Drive.
    ========================================================= */
 const DRIVE_CONFIG = {
-  apiKey: "AIzaSyCtOyOUDG951Q00BpZHnshAGEhGRctCNjg",
   rootFolderId: "1e7SVnZVxIFQYtFGRQ2wDqHvchEUSVhSH",
   // Hoja de Google Sheets "Jerarquia_Panel_Talento" — define quién ve a quién.
   // Columnas esperadas: Nombre completo | Correo @hostech.com.mx | Reporta a (correo del jefe) | Rol
@@ -577,17 +577,65 @@ async function conReintentos(fn, intentos = 3, pausaMs = 400){
       return await fn();
     } catch(err){
       ultimoError = err;
+      if(err instanceof DriveSinPermisoError) throw err;
       if(i < intentos - 1) await sleep(pausaMs * (i + 1));
     }
   }
   throw ultimoError;
 }
 
+/* ---- Lectura de Drive con la sesión de quien entra ----
+   Se pide un permiso de SOLO LECTURA de Drive (drive.readonly).
+   Google solo entrega los archivos que esa persona ya puede ver
+   en Drive, así que el acceso real lo controlan los permisos de
+   la carpeta, no este código. */
+let driveReadTokenClient = null;
+let driveReadAccessToken = null;
+
+class DriveSinPermisoError extends Error {}
+
+function requestDriveReadAccess(){
+  return new Promise((resolve, reject) => {
+    if(!driveReadTokenClient){ reject(new Error('Cliente OAuth no inicializado')); return; }
+    driveReadTokenClient.callback = (resp) => {
+      if(resp.error){ reject(resp); return; }
+      driveReadAccessToken = resp.access_token;
+      resolve(driveReadAccessToken);
+    };
+    driveReadTokenClient.requestAccessToken({ prompt: '', login_hint: currentUserEmail || '' });
+  });
+}
+
+// Botón que la persona pulsa (gesto del usuario) para que el navegador
+// no bloquee la ventana de permisos de Google.
+function conectarDrive(){
+  requestDriveReadAccess()
+    .then(() => loadEmployeesFromDrive())
+    .catch(() => setSyncStatus('⚠️ No se concedió el permiso de lectura de Drive. ' + botonConectarDrive()));
+}
+
+function botonConectarDrive(){
+  return '<button onclick="conectarDrive()" style="margin-left:8px;background:var(--accent);color:#fff;border:none;padding:4px 10px;border-radius:6px;font-weight:600;font-size:12px;cursor:pointer;">Conectar con Google Drive</button>';
+}
+
+async function driveFetch(url){
+  const token = driveWriteAccessToken || driveReadAccessToken;
+  if(!token) throw new DriveSinPermisoError('Sin permiso de Drive');
+  const res = await fetch(url, { headers: { 'Authorization': `Bearer ${token}` } });
+  if(res.status === 401){
+    // El permiso de Google dura alrededor de una hora; al vencer se pide de nuevo.
+    driveReadAccessToken = null;
+    driveWriteAccessToken = null;
+    throw new DriveSinPermisoError('Permiso de Drive vencido');
+  }
+  return res;
+}
+
 async function driveList(query){
   return conReintentos(async () => {
     const fields = encodeURIComponent('files(id,name,mimeType)');
-    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&key=${DRIVE_CONFIG.apiKey}&fields=${fields}`;
-    const res = await fetch(url);
+    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=${fields}&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+    const res = await driveFetch(url);
     if(!res.ok){
       const body = await res.text().catch(()=> '');
       throw new Error(`Drive list ${res.status}: ${body.slice(0,200)}`);
@@ -599,8 +647,8 @@ async function driveList(query){
 
 async function driveGetJson(fileId){
   return conReintentos(async () => {
-    const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media&key=${DRIVE_CONFIG.apiKey}`;
-    const res = await fetch(url);
+    const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media&supportsAllDrives=true`;
+    const res = await driveFetch(url);
     if(!res.ok) throw new Error(`Drive get ${res.status}`);
     return res.json();
   });
@@ -629,8 +677,8 @@ function normalizaTexto(s){
 
 async function driveExportCsv(fileId){
   return conReintentos(async () => {
-    const url = `https://www.googleapis.com/drive/v3/files/${fileId}/export?mimeType=text/csv&key=${DRIVE_CONFIG.apiKey}`;
-    const res = await fetch(url);
+    const url = `https://www.googleapis.com/drive/v3/files/${fileId}/export?mimeType=text/csv`;
+    const res = await driveFetch(url);
     if(!res.ok){
       const body = await res.text().catch(() => '');
       throw new Error(`Drive export ${res.status}: ${body.slice(0,200)}`);
@@ -1046,6 +1094,10 @@ function classifyPdfs(pdfFiles){
 }
 
 async function loadEmployeesFromDrive(){
+  if(!driveReadAccessToken && !driveWriteAccessToken){
+    setSyncStatus('🔒 Para ver las fichas, autoriza la lectura de Google Drive con tu cuenta.' + botonConectarDrive());
+    return;
+  }
   setSyncStatus('⏳ Sincronizando con Drive...');
   try {
     const subfolders = await driveList(
@@ -1095,7 +1147,7 @@ async function loadEmployeesFromDrive(){
     renderCards(employees);
     if(employees.length === 0){
       const detalle = subfolders.length === 0
-        ? 'No se encontró ninguna subcarpeta dentro de la carpeta raíz (revisa el ID de carpeta o los permisos para "Cualquiera con el enlace").'
+        ? 'No se encontró ninguna subcarpeta dentro de la carpeta raíz (revisa el ID de carpeta o que tu cuenta tenga acceso de lectura a la carpeta en Drive).'
         : erroresPorCarpeta.slice(0, 3).join(' · ');
       setSyncStatus(`⚠️ Conectado a Drive (${subfolders.length} subcarpeta(s) vista(s)), pero 0 se pudieron leer o mostrar. ${detalle}${avisoPermisos} <button onclick="loadEmployeesFromDrive()" style="margin-left:8px;background:var(--accent);color:#fff;border:none;padding:4px 10px;border-radius:6px;font-weight:600;font-size:12px;cursor:pointer;">Reintentar</button>`);
     } else {
@@ -1105,7 +1157,11 @@ async function loadEmployeesFromDrive(){
     }
   } catch(err){
     console.error(err);
-    setSyncStatus(`❌ No se pudo conectar con Drive (${err.message}). Revisa la API Key y los permisos para "Cualquiera con el enlace".`);
+    if(err instanceof DriveSinPermisoError){
+      setSyncStatus('🔒 Tu permiso de lectura de Drive venció o no se ha concedido.' + botonConectarDrive());
+      return;
+    }
+    setSyncStatus(`❌ No se pudo conectar con Drive (${err.message}). Revisa que tu cuenta tenga acceso de lectura a la carpeta en Drive.`);
     renderCards([]);
   }
 }
@@ -1578,6 +1634,14 @@ window.addEventListener('load', () => {
     document.getElementById('googleSignInButton'),
     { theme: 'filled_blue', size: 'large', text: 'signin_with', shape: 'pill' }
   );
+
+  // Cliente de token OAuth de SOLO LECTURA para cargar las fichas.
+  driveReadTokenClient = google.accounts.oauth2.initTokenClient({
+    client_id: AUTH_CONFIG.googleClientId,
+    scope: 'https://www.googleapis.com/auth/drive.readonly',
+    hd: AUTH_CONFIG.allowedDomain,
+    callback: '' // se define al pedir el token, ver requestDriveReadAccess()
+  });
 
   // Cliente de token OAuth aparte, solo para poder GUARDAR cambios en Drive.
   // Se pide permiso (una ventana emergente de Google) únicamente la primera
